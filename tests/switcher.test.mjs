@@ -31,7 +31,7 @@ async function fixture(options = {}) {
         'custom-api-format': 'claude_messages', model: 'new-model', 'secret-id': 'new-id',
         proxy: 'Proxy B', preset: 'Bundled preset', 'regex-preset': 'unwanted-regex', 'start-reply-with': 'unwanted-prefill',
     };
-    const extensionSettings = { connectionManager: { profiles: [profile], modelTargets: [] } };
+    const extensionSettings = { connectionManager: { profiles: [profile], modelTargets: [] }, ...options.extensionSettings };
     const secrets = {
         'custom-key': [{ id: 'old-id', label: '16Z', active: true, value: 'never-render-this-value' }, { id: 'new-id', label: '奇异果', value: 'never-render-that-value' }],
         'claude-key': [{ id: 'claude-id', label: 'Claude key' }],
@@ -127,6 +127,129 @@ async function fixture(options = {}) {
     await module.evaluate();
     return { ...module.namespace, window, document, state, settings, mapping, profile, extensionSettings, manager, commands, modelChoices, secrets, eventSource, $, setPending: promise => { pendingPreset = promise; } };
 }
+
+test('extension starts collapsed and collapses again when the extensions drawer reopens', async () => {
+    const f = await fixture();
+    const drawer = f.document.createElement('div');
+    drawer.id = 'rm_extensions_block';
+    drawer.className = 'drawer-content openDrawer';
+    drawer.append(f.document.getElementById('extensions_settings'));
+    f.document.body.append(drawer);
+    f.init();
+    const details = f.document.querySelector('#tt-independent-switcher details');
+    assert.equal(details.open, false);
+    details.open = true;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(details.open, true);
+    drawer.className = 'drawer-content closedDrawer';
+    await new Promise(resolve => setImmediate(resolve));
+    drawer.className = 'drawer-content openDrawer';
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(details.open, false);
+});
+
+test('save button persists selected model and secret; selecting the API after reload applies both automatically', async () => {
+    const f = await fixture();
+    const original = structuredClone(f.extensionSettings.connectionManager);
+    f.init();
+    const api = f.document.querySelector('[data-api]');
+    api.value = 'profile:p1';
+    api.dispatchEvent(new f.window.Event('change'));
+    f.document.querySelector('[data-secret]').value = JSON.stringify(['custom-key', 'old-id']);
+    const model = f.document.querySelector('[data-model]');
+    model.value = 'new-model';
+    model.dispatchEvent(new f.window.Event('change'));
+    await f.eventSource.emit('online');
+    assert.equal(model.value, 'new-model', 'Status refresh must not discard a pending selection');
+    f.document.querySelector('[data-save-binding]').click();
+    assert.match(f.document.querySelector('[data-status]').textContent, /已保存 API B/);
+    assert.equal(f.state.saves, 1);
+    assert.equal(f.state.connects, 0, 'Saving does not switch the active connection');
+    assert.deepEqual(f.extensionSettings.connectionManager, original);
+    const saved = JSON.parse(JSON.stringify(f.extensionSettings));
+    assert.doesNotMatch(JSON.stringify(saved.independentApiSwitcher), /never-render/);
+    assert.deepEqual(saved.independentApiSwitcher.bindings['profile:p1'], {
+        secret: JSON.stringify(['custom-key', 'old-id']), model: 'new-model',
+    });
+    const next = await fixture({ extensionSettings: saved });
+    next.init();
+    const nextApi = next.document.querySelector('[data-api]');
+    nextApi.value = 'profile:p1';
+    nextApi.dispatchEvent(new next.window.Event('change'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(next.state.url, 'https://new.example/v1');
+    assert.equal(next.state.secret, 'old-id');
+    assert.equal(next.state.model, 'new-model');
+    assert.equal(next.state.selectedPreset, 'Original');
+    assert.equal(next.state.connects, 1);
+});
+
+test('bindings override original exclusions, stay separate by profile ID and can be replaced', async () => {
+    const f = await fixture();
+    const secret = JSON.stringify(['custom-key', 'old-id']);
+    f.profile.exclude = ['model', 'secret-id'];
+    f.saveBinding('profile:p1', secret, 'old-model');
+    f.saveBinding('profile:p1', secret, 'new-model');
+    f.extensionSettings.connectionManager.profiles.push({ ...f.profile, id: 'p2', exclude: [], model: 'old-model' });
+    await f.switchApi('profile:p1');
+    assert.equal(f.state.model, 'new-model');
+    assert.equal(f.state.secret, 'old-id');
+    await f.switchApi('profile:p2');
+    assert.equal(f.state.model, 'old-model');
+    assert.equal(f.state.secret, 'new-id');
+});
+
+test('invalid save leaves previous binding intact; a deleted bound secret blocks automatic switching', async () => {
+    const f = await fixture();
+    const secret = JSON.stringify(['custom-key', 'new-id']);
+    f.saveBinding('profile:p1', secret, 'new-model');
+    const before = JSON.stringify(f.extensionSettings.independentApiSwitcher);
+    assert.throws(() => f.saveBinding('profile:p1', secret, 'missing-model'), /请选择当前列表/);
+    assert.throws(() => f.saveBinding('profile:p1', JSON.stringify(['claude-key', 'claude-id']), 'new-model'), /有效密钥/);
+    assert.throws(() => f.saveBinding('profile:deleted', secret, 'new-model'), /有效的 API/);
+    assert.equal(JSON.stringify(f.extensionSettings.independentApiSwitcher), before);
+    f.secrets['custom-key'].pop();
+    f.init();
+    const api = f.document.querySelector('[data-api]');
+    api.value = 'profile:p1';
+    api.dispatchEvent(new f.window.Event('change'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(f.document.querySelector('[data-status]').textContent, /所选密钥已不存在/);
+    assert.equal(f.state.calls.length, 0);
+    assert.equal(f.state.connects, 0);
+    assert.equal(f.document.querySelector('fieldset').disabled, false);
+});
+
+test('favorites show stars, sort first, persist on reload and can be removed without switching models', async () => {
+    const f = await fixture();
+    f.init();
+    const model = f.document.querySelector('[data-model]');
+    model.value = 'new-model';
+    model.dispatchEvent(new f.window.Event('change'));
+    f.document.querySelector('[data-favorite]').click();
+    assert.equal(model.options[1].value, 'new-model');
+    assert.match(model.options[1].textContent, /^★ /);
+    assert.equal(model.value, 'new-model');
+    assert.equal(f.state.model, 'old-model');
+    assert.equal(f.state.connects, 0);
+    assert.equal(f.state.saves, 1);
+    const next = await fixture({ extensionSettings: JSON.parse(JSON.stringify(f.extensionSettings)) });
+    next.init();
+    const nextModel = next.document.querySelector('[data-model]');
+    assert.equal(nextModel.options[1].value, 'new-model');
+    nextModel.value = 'new-model';
+    nextModel.dispatchEvent(new next.window.Event('change'));
+    const star = next.document.querySelector('[data-favorite]');
+    assert.equal(star.getAttribute('aria-pressed'), 'true');
+    star.click();
+    assert.equal(star.getAttribute('aria-pressed'), 'false');
+    assert.equal(nextModel.options[1].value, 'old-model');
+    assert.equal(nextModel.value, 'new-model');
+    assert.doesNotMatch(nextModel.textContent, /★/);
+    f.modelChoices.splice(1, 1);
+    await f.eventSource.emit('online');
+    assert.equal(f.document.querySelector('[data-model] option[value="new-model"]'), null, 'Unavailable favorites are not offered');
+});
 
 test('API switch preserves preset, unsaved prompts, sampling and saved profiles; reconnects only after all fields', async () => {
     const f = await fixture();

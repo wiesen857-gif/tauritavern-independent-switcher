@@ -7,8 +7,17 @@ import { SlashCommandParser } from '/scripts/slash-commands/SlashCommandParser.j
 import { resolveSecretKey, secret_state, SECRET_KEYS } from '/scripts/secrets.js';
 
 const ROOT_ID = 'tt-independent-switcher';
+const SETTINGS_KEY = 'independentApiSwitcher';
 const oai_settings = openai.oai_settings;
 let busy = false;
+
+function getBinding(key) {
+    return extension_settings[SETTINGS_KEY]?.bindings?.[key];
+}
+
+function isFavorite(model) {
+    return extension_settings[SETTINGS_KEY]?.favorites?.includes(model) ?? false;
+}
 
 function family(api) {
     return api === 'koboldhorde' ? 'kobold' : api;
@@ -45,8 +54,30 @@ function getModels() {
     const entries = SlashCommandParser.commands.model?.unnamedArgumentList?.[0]?.enumProvider?.() ?? [];
     return entries.filter(entry => entry.value).map(entry => ({
         key: String(entry.value),
-        label: entry.description ? `${entry.description} · ${entry.value}` : String(entry.value),
-    }));
+        label: `${isFavorite(String(entry.value)) ? '★ ' : ''}${entry.description ? `${entry.description} · ${entry.value}` : entry.value}`,
+    })).sort((a, b) => Number(isFavorite(b.key)) - Number(isFavorite(a.key)));
+}
+
+export function saveBinding(key, secretChoice, model) {
+    if (busy) throw new Error('正在切换，请等待完成后保存。');
+    const entry = getConnections().find(entry => entry.key === key);
+    if (!entry) throw new Error('请先选择有效的 API 配置。');
+    if (family(CONNECT_API_MAP[entry.item.api]?.selected) !== family(main_api)) {
+        throw new Error('请选择与当前补全类型相同的 API 配置。');
+    }
+    if (!getModels().some(entry => entry.key === model)) throw new Error('请选择当前列表中的模型后再保存。');
+    const secrets = getSecretOptions(entry);
+    const savedId = entry.modelOnly ? entry.item.secretRef?.id : entry.item.exclude?.includes('secret-id') ? null : entry.item['secret-id'];
+    const chosen = secretChoice || getBinding(key)?.secret;
+    const secret = chosen ? secrets.find(secret => secret.key === chosen)
+        : savedId ? secrets.find(secret => secret.id === savedId && (!entry.modelOnly || secret.secretKey === entry.item.secretRef.key))
+            : secrets.find(secret => secret_state[secret.secretKey]?.some(item => item.id === secret.id && item.active));
+    if (!secret) throw new Error('请选择此 API 的有效密钥后再保存。');
+    const settings = extension_settings[SETTINGS_KEY] ??= {};
+    settings.bindings ??= {};
+    settings.bindings[key] = { secret: secret.key, model };
+    saveSettingsDebounced();
+    return entry.label;
 }
 
 async function command(name, value = '', args = {}) {
@@ -92,6 +123,9 @@ export async function switchApi(key, secretChoice = '') {
         for (const name of ['api', 'custom-api-format', 'api-url', 'proxy', 'model', 'secret-id']) {
             if (!excluded.includes(name) && item[name]) fields[name] = String(item[name]);
         }
+        const binding = getBinding(key);
+        if (binding) fields.model = binding.model;
+        secretChoice ||= binding?.secret || '';
         const availableSecrets = getSecretOptions(entry);
         const chosenSecret = secretChoice ? availableSecrets.find(secret => secret.key === secretChoice) : null;
         if (secretChoice && !chosenSecret) throw new Error('所选密钥已不存在或不适用于此 API，请刷新后重新选择。');
@@ -159,7 +193,7 @@ export async function switchApi(key, secretChoice = '') {
         // No /profile replay and no saved-profile mutation: preset/regex/format bindings stay untouched.
         return entry.label;
     }).then(label => {
-        connectCurrentApi();
+        if (!connectCurrentApi()) throw new Error('API 已应用，但未能发起连接，请检查原 API 面板。');
         return label;
     });
 }
@@ -227,20 +261,32 @@ function refreshSecrets(root) {
     const apiKey = root.querySelector('[data-api]').value;
     const entry = getConnections().find(entry => entry.key === apiKey);
     const select = root.querySelector('[data-secret]');
-    const preferred = select.dataset.api === apiKey ? select.value : '';
+    const binding = getBinding(apiKey);
+    const preferred = select.dataset.api === apiKey ? select.value : binding?.secret || '';
     const secrets = getSecretOptions(entry);
     fillSelect(select, secrets, preferred);
     select.dataset.api = apiKey;
-    select.options[0].textContent = entry ? '使用原配置的密钥设置' : '请先选择 API 配置';
+    select.options[0].textContent = entry ? binding ? '使用已保存绑定的密钥' : '使用原配置的密钥设置' : '请先选择 API 配置';
     select.disabled = !entry;
     const savedId = entry?.modelOnly ? entry.item.secretRef?.id : entry?.item.exclude?.includes('secret-id') ? null : entry?.item['secret-id'];
     const saved = secrets.find(secret => secret.id === savedId);
     root.querySelector('[data-secret-note]').textContent = !entry ? '选择 API 后显示该类型已保存的密钥。'
+        : binding && !secrets.some(secret => secret.key === binding.secret) && !select.value ? '已绑定的密钥不存在，请改选有效密钥并重新保存绑定。'
         : select.value ? '将使用所选密钥替代原配置的密钥设置；不会改写已保存的配置。'
         : savedId && !saved ? '原配置引用的密钥已失效，请选择一个有效密钥，再点击“应用 API 与密钥”。'
         : !secrets.length ? '此 API 类型没有已保存的密钥，请先在原 API 面板添加。'
         : saved ? `原配置密钥：${saved.label}。可在此临时改选，不改写原配置。`
         : '原配置未指定密钥；可在此选择，否则沿用当前密钥设置。';
+}
+
+function updateModelControls(root) {
+    const model = root.querySelector('[data-model]').value;
+    root.querySelector('[data-apply-model]').disabled = !model || model === getCurrentModel();
+    const favorite = root.querySelector('[data-favorite]');
+    favorite.disabled = !model;
+    favorite.textContent = isFavorite(model) ? '★ 已收藏（点击取消）' : '☆ 收藏模型';
+    favorite.setAttribute('aria-pressed', String(isFavorite(model)));
+    root.querySelector('[data-save-binding]').disabled = !root.querySelector('[data-api]').value || !model;
 }
 
 function refresh() {
@@ -257,14 +303,17 @@ function refresh() {
     fillSelect(root.querySelector('[data-preset]'), (presets?.getAllPresets() ?? []).map(name => ({ key: name, label: name })), presets?.getSelectedPresetName());
     const currentModel = getCurrentModel();
     const models = getModels();
-    fillSelect(root.querySelector('[data-model]'), models, currentModel);
+    const modelSelect = root.querySelector('[data-model]');
+    const preferredModel = modelSelect.dataset.current === currentModel && modelSelect.value ? modelSelect.value : currentModel;
+    fillSelect(modelSelect, models, preferredModel);
+    modelSelect.dataset.current = currentModel;
     root.querySelector('[data-current]').textContent = `当前预设：${presets?.getSelectedPresetName() || '无'} · API：${main_api === 'openai' ? oai_settings.chat_completion_source : main_api}`;
     root.querySelector('[data-current-model]').textContent = `当前模型：${currentModel || '未选择'}`;
     root.querySelector('[data-empty]').textContent = entries.length ? '' : '没有已保存的连接配置。请先在原 API 面板保存连接配置，再点刷新。';
     root.querySelector('[data-model-empty]').textContent = models.length ? '' : '当前 API 尚无可选模型。请先在原 API 面板加载模型，再点刷新。';
     root.querySelector('[data-apply-api]').disabled = !apiSelect.value;
     root.querySelector('[data-apply-preset]').disabled = !root.querySelector('[data-preset]').value;
-    root.querySelector('[data-apply-model]').disabled = !root.querySelector('[data-model]').value || root.querySelector('[data-model]').value === currentModel;
+    updateModelControls(root);
 }
 
 export function init() {
@@ -274,7 +323,7 @@ export function init() {
     const root = document.createElement('div');
     root.id = ROOT_ID;
     root.innerHTML = `
-      <details open>
+      <details>
         <summary><b>API / 预设 / 模型独立切换</b></summary>
         <p class="ttis-note">分别应用连接、预设和模型，已有配置无需重新录入。</p>
         <p data-current class="ttis-current"></p>
@@ -290,9 +339,12 @@ export function init() {
           <p class="ttis-note">应用 API、地址、模型、反代和密钥引用，保留当前预设及未保存的提示词设置。</p>
           <label for="ttis-model">当前 API 的模型</label>
           <select id="ttis-model" data-model class="text_pole"></select>
+          <button type="button" data-favorite class="menu_button" aria-pressed="false">☆ 收藏模型</button>
           <button type="button" data-apply-model class="menu_button">仅切换模型</button>
           <p data-model-empty class="ttis-note"></p>
           <p class="ttis-note">模型列表来自原 API 面板；切换成功后自动连接当前 API，不重新应用连接配置或预设。</p>
+          <button type="button" data-save-binding class="menu_button">保存模型与密钥绑定</button>
+          <p class="ttis-note">将上方选中的模型和密钥绑定到所选 API；下次选择该 API 时自动应用并连接。仅在本扩展生效。</p>
           <label for="ttis-preset">已有预设</label>
           <select id="ttis-preset" data-preset class="text_pole"></select>
           <button type="button" data-apply-preset class="menu_button">仅切换预设</button>
@@ -317,13 +369,35 @@ export function init() {
     root.querySelector('[data-api]').addEventListener('change', () => {
         refreshSecrets(root);
         root.querySelector('[data-apply-api]').disabled = !root.querySelector('[data-api]').value;
+        updateModelControls(root);
+        if (getBinding(root.querySelector('[data-api]').value)) void apply('api');
     });
     root.querySelector('[data-secret]').addEventListener('change', () => refreshSecrets(root));
     root.querySelector('[data-preset]').addEventListener('change', () => {
         root.querySelector('[data-apply-preset]').disabled = !root.querySelector('[data-preset]').value;
     });
-    root.querySelector('[data-model]').addEventListener('change', () => {
-        root.querySelector('[data-apply-model]').disabled = !root.querySelector('[data-model]').value || root.querySelector('[data-model]').value === getCurrentModel();
+    root.querySelector('[data-model]').addEventListener('change', () => updateModelControls(root));
+    root.querySelector('[data-favorite]').addEventListener('click', () => {
+        const select = root.querySelector('[data-model]');
+        const model = select.value;
+        if (!model) return;
+        const settings = extension_settings[SETTINGS_KEY] ??= {};
+        settings.favorites = isFavorite(model) ? settings.favorites.filter(value => value !== model)
+            : [...(settings.favorites ?? []), model];
+        saveSettingsDebounced();
+        fillSelect(select, getModels(), model);
+        updateModelControls(root);
+    });
+    root.querySelector('[data-save-binding]').addEventListener('click', () => {
+        const status = root.querySelector('[data-status]');
+        root.querySelector('[data-save-binding]').after(status);
+        try {
+            const label = saveBinding(root.querySelector('[data-api]').value, root.querySelector('[data-secret]').value, root.querySelector('[data-model]').value);
+            status.textContent = `已保存 ${label} 的模型与密钥绑定；下次选择此 API 时自动应用。`;
+            refreshSecrets(root);
+        } catch (error) {
+            status.textContent = error.message || '保存失败。';
+        }
     });
     const apply = async (kind) => {
         const status = root.querySelector('[data-status]');
@@ -334,6 +408,7 @@ export function init() {
         try {
             const value = root.querySelector(`[data-${kind}]`).value;
             const label = await (kind === 'api' ? switchApi(value, root.querySelector('[data-secret]').value) : kind === 'preset' ? switchPreset(value) : switchModel(value));
+            if (kind === 'api' || kind === 'model') root.querySelector('[data-model]').dataset.current = '';
             status.textContent = kind === 'api' ? `已应用 ${label}，预设已保留；连接结果请查看原 API 面板。` : kind === 'preset' ? `已应用预设 ${label}，连接已保留。` : `已切换到模型 ${label}，API 和预设已保留，已发起连接；连接结果请查看原 API 面板。`;
         } catch (error) {
             status.textContent = error.message || '切换失败，请检查原 API 面板。';
@@ -346,6 +421,15 @@ export function init() {
     root.querySelector('[data-apply-preset]').addEventListener('click', () => apply('preset'));
     root.querySelector('[data-apply-model]').addEventListener('click', () => apply('model'));
     root.querySelector('details').addEventListener('toggle', refresh);
+    const drawer = document.getElementById('rm_extensions_block');
+    if (drawer) {
+        const drawerObserver = new MutationObserver(records => {
+            if (records.some(record => /\bopenDrawer\b/.test(record.oldValue ?? '') !== drawer.classList.contains('openDrawer'))) {
+                root.querySelector('details').open = false;
+            }
+        });
+        drawerObserver.observe(drawer, { attributes: true, attributeFilter: ['class'], attributeOldValue: true });
+    }
     for (const event of ['CONNECTION_PROFILE_CREATED', 'CONNECTION_PROFILE_UPDATED', 'CONNECTION_PROFILE_DELETED', 'MODEL_TARGET_CREATED', 'MODEL_TARGET_UPDATED', 'MODEL_TARGET_DELETED', 'PRESET_CHANGED', 'MAIN_API_CHANGED', 'CHATCOMPLETION_MODEL_CHANGED', 'ONLINE_STATUS_CHANGED', 'SECRET_WRITTEN', 'SECRET_DELETED', 'SECRET_ROTATED', 'SECRET_EDITED']) {
         if (event_types[event]) eventSource.on(event_types[event], refresh);
     }
