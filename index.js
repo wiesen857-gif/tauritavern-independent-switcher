@@ -323,7 +323,7 @@ export function init() {
     const root = document.createElement('div');
     root.id = ROOT_ID;
     root.innerHTML = `
-      <details>
+      <details open>
         <summary><b>API / 预设 / 模型独立切换</b></summary>
         <p class="ttis-note">分别应用连接、预设和模型，已有配置无需重新录入。</p>
         <p data-current class="ttis-current"></p>
@@ -424,8 +424,8 @@ export function init() {
     const drawer = document.getElementById('rm_extensions_block');
     if (drawer) {
         const drawerObserver = new MutationObserver(records => {
-            if (records.some(record => /\bopenDrawer\b/.test(record.oldValue ?? '') !== drawer.classList.contains('openDrawer'))) {
-                root.querySelector('details').open = false;
+            if (drawer.classList.contains('openDrawer') && records.some(record => !/\bopenDrawer\b/.test(record.oldValue ?? ''))) {
+                root.querySelector('details').open = true;
             }
         });
         drawerObserver.observe(drawer, { attributes: true, attributeFilter: ['class'], attributeOldValue: true });
